@@ -271,6 +271,61 @@ async fn router_side_rejections_use_the_anthropic_envelope() {
 }
 
 #[tokio::test]
+async fn thinking_display_updates_reaches_the_worker() {
+    for thinking in [
+        json!({"type": "adaptive", "display": "updates"}),
+        json!({"type": "enabled", "budget_tokens": 2048, "display": "updates"}),
+    ] {
+        let mock = MockWorker::start(vec![]).await;
+        let (status, _, body) = post(
+            build_ctx(mock.url.clone()),
+            "/v1/messages",
+            json!({"model": MODEL, "max_tokens": 4096, "thinking": thinking,
+                   "messages": [{"role": "user", "content": "reply OK"}]}),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "{thinking}: {}",
+            String::from_utf8_lossy(&body)
+        );
+        let response: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(response["type"], "message");
+        assert_eq!(response["content"], json!([{"type": "text", "text": "ok"}]));
+
+        let sent = captured(&mock).expect("valid request must reach the worker");
+        assert_eq!(sent["chat_template_kwargs"]["thinking"], true);
+        assert_eq!(sent["chat_template_kwargs"]["enable_thinking"], true);
+    }
+}
+
+#[tokio::test]
+async fn thinking_display_unknown_is_rejected_before_the_worker() {
+    let mock = MockWorker::start(vec![]).await;
+    let (status, _, body) = post(
+        build_ctx(mock.url.clone()),
+        "/v1/messages",
+        json!({"model": MODEL, "max_tokens": 4096,
+               "thinking": {"type": "adaptive", "display": "unknown"},
+               "messages": [{"role": "user", "content": "reply OK"}]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_anthropic_error(&body, "invalid_request_error");
+    let response: Value = serde_json::from_slice(&body).unwrap();
+    let message = response["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("thinking.display") && message.contains("unknown"),
+        "{message}"
+    );
+    assert!(
+        captured(&mock).is_none(),
+        "rejected request reached the worker"
+    );
+}
+
+#[tokio::test]
 async fn count_tokens() {
     let mock = MockWorker::start(vec![]).await;
     let dir = tempfile::tempdir().unwrap();
